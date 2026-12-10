@@ -10,7 +10,7 @@ from urllib.parse import quote
 import aiohttp
 import attr
 
-from .base import DuetAPIBase, reauthenticate
+from .base import DuetAPIBase, password_redacted, reauthenticate
 
 
 @attr.s
@@ -81,11 +81,12 @@ class DuetSoftwareFramework(DuetAPIBase):
                 self.session.headers.clear()
 
             json_response = {}
-            async with self.session.get(url, params=params) as r:
-                if r.status == self.HTTP_OK:
-                    json_response = await r.json()
-                    if 'sessionKey' in json_response:
-                        self.session.headers['X-Session-Key'] = str(json_response['sessionKey'])
+            with password_redacted():
+                async with self.session.get(url, params=params) as r:
+                    if r.status == self.HTTP_OK:
+                        json_response = await r.json()
+                        if 'sessionKey' in json_response:
+                            self.session.headers['X-Session-Key'] = str(json_response['sessionKey'])
 
             return json_response
 
