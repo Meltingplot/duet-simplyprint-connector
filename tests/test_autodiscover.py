@@ -214,3 +214,45 @@ async def test_connect_to_duet_without_unique_id(monkeypatch):
 
     assert await autodiscover.connect_to_duet('10.42.0.2', 'reprap') is None
     duet.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'dwc_settings',
+    [
+        # DWC 3.7 stores its settings at the top level (lab printer, DWC 3.7.1)
+        {'schemaVersion': 5, 'webcam': {'enabled': True, 'url': 'http://192.168.172.143/webcam'}},
+        # DWC up to 3.6 nests them under 'main'
+        {'main': {'webcam': {'url': 'http://192.168.172.143/webcam'}}, 'machine': {}},
+    ],
+    ids=['dwc-3.7', 'dwc-3.6'],
+)
+async def test_get_webcam_url_reads_both_dwc_settings_formats(monkeypatch, dwc_settings):
+    duet = MagicMock(spec=RepRapFirmware)
+    duet.address = 'http://192.168.172.143'
+    autodiscover = meltingplot.duet_simplyprint_connector.cli.autodiscover
+    monkeypatch.setattr(autodiscover, 'download_dwc_file', AsyncMock(return_value=dwc_settings))
+
+    assert await get_webcam_url(duet) == 'http://192.168.172.143/webcam'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'dwc_settings',
+    [
+        {'schemaVersion': 5, 'webcam': {'enabled': False, 'url': 'http://192.168.172.143/webcam'}},
+        {'schemaVersion': 5, 'webcam': {'enabled': True, 'url': ''}},
+        {'main': {'webcam': {'url': ''}}},
+        {'main': {}},
+        {'schemaVersion': 5},
+    ],
+    ids=['disabled', 'empty-url', 'empty-url-dwc-3.6', 'no-webcam-dwc-3.6', 'no-webcam-dwc-3.7'],
+)
+async def test_get_webcam_url_without_webcam(monkeypatch, dwc_settings):
+    """Without a webcam no URL is returned, rather than the Duet's own address."""
+    duet = MagicMock(spec=RepRapFirmware)
+    duet.address = 'http://192.168.172.143'
+    autodiscover = meltingplot.duet_simplyprint_connector.cli.autodiscover
+    monkeypatch.setattr(autodiscover, 'download_dwc_file', AsyncMock(return_value=dwc_settings))
+
+    assert await get_webcam_url(duet) is None
