@@ -12,6 +12,18 @@ from .context import FileProgressStateEnum, VirtualClient, VirtualConfig
 from simplyprint_ws_client.core.ws_protocol.messages import FileDemandData, SkipObjectsDemandData
 from simplyprint_ws_client.core.state import PrinterStatus
 from meltingplot.duet_simplyprint_connector.duet.model import DuetState, merge_dictionary
+from meltingplot.duet_simplyprint_connector.duet.object_model import Board, ObjectModel, TimesLeft
+
+
+def _job(raw_job):
+    """Parse a raw ``job`` object model section."""
+    return ObjectModel({'job': raw_job}).job
+
+
+def _objects(raw_objects):
+    """Parse raw ``job.build.objects``."""
+    return _job({'build': {'objects': raw_objects}}).objects
+
 
 @pytest.fixture
 def virtual_client():
@@ -214,17 +226,17 @@ async def test_handle_heater_faults_sets_error_and_creates_notification(virtual_
     virtual_client.event_loop = asyncio.get_event_loop()
 
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'heat': {
             'heaters': [
                 {'state': 'fault'},
                 {'state': 'active'},
             ]
         }
-    }
+    })
 
     # Act
-    await virtual_client._handle_heater_faults(old_om=None)
+    await virtual_client._handle_heater_faults()
 
     # Assert
     assert virtual_client.printer.status == PrinterStatus.ERROR
@@ -241,17 +253,17 @@ async def test_handle_heater_faults_no_notification_if_no_faults(virtual_client)
     virtual_client.printer.status = PrinterStatus.OPERATIONAL
 
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'heat': {
             'heaters': [
                 {'state': 'active'},
                 {'state': 'active'},
             ]
         }
-    }
+    })
 
     # Act
-    await virtual_client._handle_heater_faults(old_om=None)
+    await virtual_client._handle_heater_faults()
 
     # Assert
     assert virtual_client.printer.status == PrinterStatus.OPERATIONAL
@@ -266,7 +278,7 @@ async def test_handle_heater_faults_retains_only_active_faults(virtual_client):
     virtual_client.event_loop = asyncio.get_event_loop()
 
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'heat': {
             'heaters': [
                 {'state': 'fault'},
@@ -274,10 +286,10 @@ async def test_handle_heater_faults_retains_only_active_faults(virtual_client):
                 {'state': 'fault'},
             ]
         }
-    }
+    })
 
     # Act
-    await virtual_client._handle_heater_faults(old_om=None)
+    await virtual_client._handle_heater_faults()
 
     # Assert
     assert virtual_client.printer.notifications.keyed.call_count == 2
@@ -293,7 +305,7 @@ async def test_handle_heater_faults_partial_om(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.logger = Mock()
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'heat': {
             'heaters': [
                 None,
@@ -301,10 +313,10 @@ async def test_handle_heater_faults_partial_om(virtual_client):
                 {'state': 'active', 'current': 200.0},
             ]
         }
-    }
+    })
 
     # Should not raise
-    await virtual_client._handle_heater_faults(old_om=None)
+    await virtual_client._handle_heater_faults()
 
     virtual_client.printer.notifications.filter_retain_keys.assert_called_once()
 
@@ -354,7 +366,7 @@ async def test_update_skipped_objects_reports_cancelled(virtual_client):
         },
     }
 
-    await virtual_client._update_skipped_objects(job_status)
+    await virtual_client._update_skipped_objects(_job(job_status))
 
     assert virtual_client.printer.job_info.skipped_objects == [0, 2]
     assert virtual_client.printer.job_info.object == 1
@@ -375,7 +387,7 @@ async def test_update_skipped_objects_no_cancelled(virtual_client):
         },
     }
 
-    await virtual_client._update_skipped_objects(job_status)
+    await virtual_client._update_skipped_objects(_job(job_status))
 
     assert virtual_client.printer.job_info.skipped_objects == []
     assert virtual_client.printer.job_info.object == 0
@@ -388,7 +400,7 @@ async def test_update_skipped_objects_no_build_data(virtual_client):
     virtual_client.send = AsyncMock()
     job_status = {}
 
-    await virtual_client._update_skipped_objects(job_status)
+    await virtual_client._update_skipped_objects(_job(job_status))
 
     assert virtual_client.printer.job_info.skipped_objects == []
 
@@ -402,16 +414,16 @@ async def test_send_build_objects_only_on_change(virtual_client):
         {'name': 'object_1', 'x': [20, 30], 'y': [20, 30]},
     ]
 
-    await virtual_client._send_build_objects(build_objects)
+    await virtual_client._send_build_objects(_objects(build_objects))
     assert virtual_client.send.call_count == 1
 
     # Same objects again — should not send
-    await virtual_client._send_build_objects(build_objects)
+    await virtual_client._send_build_objects(_objects(build_objects))
     assert virtual_client.send.call_count == 1
 
     # Changed objects - should send
     build_objects[0]['cancelled'] = True
-    await virtual_client._send_build_objects(build_objects)
+    await virtual_client._send_build_objects(_objects(build_objects))
     assert virtual_client.send.call_count == 2
 
 
@@ -549,7 +561,7 @@ def test_set_printer_name_matching(virtual_client):
     """Test _set_printer_name extracts MBL model from matching name."""
     virtual_client.printer = Mock()
     network = {'name': 'meltingplot-MBL 100 ABC123'}
-    virtual_client._set_printer_name(network)
+    virtual_client._set_printer_name(network['name'])
     assert 'Meltingplot' in virtual_client.printer.firmware.machine_name
     assert 'MBL' in virtual_client.printer.firmware.machine_name
 
@@ -558,7 +570,7 @@ def test_set_printer_name_non_matching(virtual_client):
     """Test _set_printer_name falls back to network name."""
     virtual_client.printer = Mock()
     network = {'name': 'My Custom Printer'}
-    virtual_client._set_printer_name(network)
+    virtual_client._set_printer_name(network['name'])
     assert virtual_client.printer.firmware.machine_name == 'My Custom Printer'
 
 
@@ -569,7 +581,7 @@ def test_set_firmware_info(virtual_client):
         'firmwareName': 'RepRapFirmware',
         'firmwareVersion': '3.4.5',
     }
-    virtual_client._set_firmware_info(board)
+    virtual_client._set_firmware_info(Board.parse(board))
     assert virtual_client.printer.firmware.name == 'RepRapFirmware'
     assert virtual_client.printer.firmware.version == '3.4.5'
 
@@ -577,9 +589,8 @@ def test_set_firmware_info(virtual_client):
 def test_validate_duet_unique_id_match(virtual_client):
     """Test _validate_duet_unique_id passes on match."""
     virtual_client.config.duet_unique_id = 'abc123'
-    board = {'uniqueId': 'abc123'}
     # Should not raise
-    virtual_client._validate_duet_unique_id(board)
+    virtual_client._validate_duet_unique_id('abc123')
 
 
 def test_validate_duet_unique_id_mismatch(virtual_client):
@@ -587,17 +598,15 @@ def test_validate_duet_unique_id_mismatch(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.logger = Mock()
     virtual_client.config.duet_unique_id = 'abc123'
-    board = {'uniqueId': 'xyz789'}
     with pytest.raises(ValueError, match='Unique ID mismatch'):
-        virtual_client._validate_duet_unique_id(board)
+        virtual_client._validate_duet_unique_id('xyz789')
 
 
 @pytest.mark.asyncio
 async def test_set_duet_unique_id(virtual_client):
     """Test _set_duet_unique_id sets config and emits event."""
     virtual_client.event_bus = AsyncMock()
-    board = {'uniqueId': 'new_id_123'}
-    await virtual_client._set_duet_unique_id(board)
+    await virtual_client._set_duet_unique_id('new_id_123')
     assert virtual_client.config.duet_unique_id == 'new_id_123'
     virtual_client.event_bus.emit.assert_awaited_once()
 
@@ -613,7 +622,7 @@ async def test_update_job_progress_normal(virtual_client):
         'file': {'filament': [100.0, 100.0]},
         'rawExtrusion': 100.0,
     }
-    await virtual_client._update_job_progress(job_status)
+    await virtual_client._update_job_progress(_job(job_status))
     assert virtual_client.printer.job_info.progress == 50.0
 
 
@@ -625,7 +634,7 @@ async def test_update_job_progress_zero_filament(virtual_client):
         'file': {'filament': [0.0]},
         'rawExtrusion': 0.0,
     }
-    await virtual_client._update_job_progress(job_status)
+    await virtual_client._update_job_progress(_job(job_status))
     assert virtual_client.printer.job_info.progress == 0.0
 
 
@@ -633,38 +642,38 @@ async def test_update_job_progress_zero_filament(virtual_client):
 async def test_update_job_progress_missing_key(virtual_client):
     """Test _update_job_progress handles missing keys."""
     virtual_client.printer = Mock()
-    await virtual_client._update_job_progress({})
+    await virtual_client._update_job_progress(_job({}))
     assert virtual_client.printer.job_info.progress == 0.0
 
 
 @pytest.mark.asyncio
-async def test_update_job_times_left_normal(virtual_client):
-    """Test _update_job_times_left with valid timesLeft."""
+async def test_update_times_left_from_job_normal(virtual_client):
+    """Test _update_times_left with valid timesLeft."""
     virtual_client.printer = Mock()
     job_status = {
         'timesLeft': {'filament': 300, 'slicer': 200, 'file': 100},
     }
-    await virtual_client._update_job_times_left(job_status)
+    await virtual_client._update_times_left(_job(job_status).times_left)
     # filament has priority
     assert virtual_client.printer.job_info.time == 300
 
 
 @pytest.mark.asyncio
-async def test_update_job_times_left_fallback(virtual_client):
-    """Test _update_job_times_left falls back through priority chain."""
+async def test_update_times_left_from_job_fallback(virtual_client):
+    """Test _update_times_left falls back through priority chain."""
     virtual_client.printer = Mock()
     job_status = {
         'timesLeft': {'filament': None, 'slicer': None, 'file': 100},
     }
-    await virtual_client._update_job_times_left(job_status)
+    await virtual_client._update_times_left(_job(job_status).times_left)
     assert virtual_client.printer.job_info.time == 100
 
 
 @pytest.mark.asyncio
-async def test_update_job_times_left_missing(virtual_client):
-    """Test _update_job_times_left handles missing timesLeft."""
+async def test_update_times_left_from_job_missing(virtual_client):
+    """Test _update_times_left handles missing timesLeft."""
     virtual_client.printer = Mock()
-    await virtual_client._update_job_times_left({})
+    await virtual_client._update_times_left(_job({}).times_left)
     assert virtual_client.printer.job_info.time == 0
 
 
@@ -676,7 +685,7 @@ async def test_update_job_filename(virtual_client):
         'file': {'fileName': '0:/gcodes/subfolder/test.gcode'},
         'duration': 5,
     }
-    await virtual_client._update_job_filename(job_status)
+    await virtual_client._update_job_filename(_job(job_status))
     assert virtual_client.printer.job_info.filename == 'test.gcode'
     assert virtual_client.printer.job_info.started is True
 
@@ -685,7 +694,7 @@ async def test_update_job_filename(virtual_client):
 async def test_update_job_filename_missing(virtual_client):
     """Test _update_job_filename handles missing data gracefully."""
     virtual_client.printer = Mock()
-    await virtual_client._update_job_filename({})
+    await virtual_client._update_job_filename(_job({}))
     # Should not crash; no assertion on filename since it's a Mock
 
 
@@ -693,7 +702,7 @@ async def test_update_job_filename_missing(virtual_client):
 async def test_update_job_layer(virtual_client):
     """Test _update_job_layer extracts layer from job status."""
     virtual_client.printer = Mock()
-    await virtual_client._update_job_layer({'layer': 42})
+    await virtual_client._update_job_layer(_job({'layer': 42}))
     assert virtual_client.printer.job_info.layer == 42
 
 
@@ -701,7 +710,7 @@ async def test_update_job_layer(virtual_client):
 async def test_update_job_layer_missing(virtual_client):
     """Test _update_job_layer defaults to 0."""
     virtual_client.printer = Mock()
-    await virtual_client._update_job_layer({})
+    await virtual_client._update_job_layer(_job({}))
     assert virtual_client.printer.job_info.layer == 0
 
 
@@ -709,16 +718,16 @@ async def test_update_job_layer_missing(virtual_client):
 async def test_update_times_left_priority(virtual_client):
     """Test _update_times_left follows filament > slicer > file > 0."""
     virtual_client.printer = Mock()
-    await virtual_client._update_times_left({'filament': 100, 'slicer': 200, 'file': 300})
+    await virtual_client._update_times_left(TimesLeft(filament=100, slicer=200, file=300))
     assert virtual_client.printer.job_info.time == 100
 
-    await virtual_client._update_times_left({'filament': None, 'slicer': 200, 'file': 300})
+    await virtual_client._update_times_left(TimesLeft(filament=None, slicer=200, file=300))
     assert virtual_client.printer.job_info.time == 200
 
-    await virtual_client._update_times_left({'filament': None, 'slicer': None, 'file': 300})
+    await virtual_client._update_times_left(TimesLeft(filament=None, slicer=None, file=300))
     assert virtual_client.printer.job_info.time == 300
 
-    await virtual_client._update_times_left({'filament': None, 'slicer': None, 'file': None})
+    await virtual_client._update_times_left(TimesLeft(filament=None, slicer=None, file=None))
     assert virtual_client.printer.job_info.time == 0
 
 
@@ -726,7 +735,7 @@ async def test_update_times_left_priority(virtual_client):
 async def test_is_printing_by_status(virtual_client):
     """Test _is_printing returns True for printing-related statuses."""
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {'job': {'file': {}}}
+    virtual_client.duet.model = ObjectModel({'job': {'file': {}}})
 
     for status in [PrinterStatus.PRINTING, PrinterStatus.PAUSED, PrinterStatus.PAUSING, PrinterStatus.RESUMING]:
         virtual_client.printer = Mock()
@@ -740,7 +749,7 @@ async def test_is_printing_by_filename(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.status = PrinterStatus.OPERATIONAL
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {'job': {'file': {'filename': 'test.gcode'}}}
+    virtual_client.duet.model = ObjectModel({'job': {'file': {'fileName': '0:/gcodes/test.gcode'}}})
 
     assert await virtual_client._is_printing() is True
 
@@ -751,7 +760,7 @@ async def test_is_printing_false(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.status = PrinterStatus.OPERATIONAL
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {'job': {'file': {}}}
+    virtual_client.duet.model = ObjectModel({'job': {'file': {}}})
 
     assert await virtual_client._is_printing() is False
 
@@ -762,7 +771,7 @@ async def test_update_printer_status_cancelling(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.status = PrinterStatus.PRINTING
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {'state': {'status': 'cancelling'}, 'job': {'file': {}}}
+    virtual_client.duet.model = ObjectModel({'state': {'status': 'cancelling'}, 'job': {'file': {}}})
 
     await virtual_client._update_printer_status()
 
@@ -777,7 +786,7 @@ async def test_update_printer_status_finished(virtual_client):
     virtual_client.printer.status = PrinterStatus.PRINTING
     virtual_client.printer.job_info.started = True
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {'state': {'status': 'idle'}, 'job': {'file': {}}}
+    virtual_client.duet.model = ObjectModel({'state': {'status': 'idle'}, 'job': {'file': {}}})
 
     await virtual_client._update_printer_status()
 
@@ -807,7 +816,7 @@ async def test_update_temperatures(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.tools = [Mock()]
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'heat': {
             'bedHeaters': [0],
             'heaters': [
@@ -818,7 +827,7 @@ async def test_update_temperatures(virtual_client):
         'tools': [
             {'heaters': [1]},
         ],
-    }
+    })
 
     await virtual_client._update_temperatures()
 
@@ -835,7 +844,7 @@ async def test_update_temperatures_off_state(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.tools = [Mock()]
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'heat': {
             'bedHeaters': [0],
             'heaters': [
@@ -846,7 +855,7 @@ async def test_update_temperatures_off_state(virtual_client):
         'tools': [
             {'heaters': [1]},
         ],
-    }
+    })
 
     await virtual_client._update_temperatures()
 
@@ -859,13 +868,13 @@ async def test_update_filament_sensor_loaded(virtual_client):
     """Test _update_filament_sensor sets LOADED when status is ok."""
     virtual_client.printer = Mock()
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'sensors': {
             'filamentMonitors': [
                 {'enableMode': 1, 'status': 'ok'},
             ],
         },
-    }
+    })
 
     await virtual_client._update_filament_sensor()
 
@@ -878,13 +887,13 @@ async def test_update_filament_sensor_runout(virtual_client):
     """Test _update_filament_sensor sets RUNOUT when status is not ok."""
     virtual_client.printer = Mock()
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'sensors': {
             'filamentMonitors': [
                 {'enableMode': 1, 'status': 'noFilament'},
             ],
         },
-    }
+    })
 
     await virtual_client._update_filament_sensor()
 
@@ -898,7 +907,7 @@ async def test_update_filament_sensor_calibrated_runout(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.status = PrinterStatus.PAUSED
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'sensors': {
             'filamentMonitors': [
                 {
@@ -909,7 +918,7 @@ async def test_update_filament_sensor_calibrated_runout(virtual_client):
                 },
             ],
         },
-    }
+    })
 
     await virtual_client._update_filament_sensor()
 
@@ -922,7 +931,7 @@ async def test_update_filament_sensor_partial_om(virtual_client):
     """Test _update_filament_sensor skips None monitors in partial OM."""
     virtual_client.printer = Mock()
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
+    virtual_client.duet.model = ObjectModel({
         'sensors': {
             'filamentMonitors': [
                 None,
@@ -930,7 +939,7 @@ async def test_update_filament_sensor_partial_om(virtual_client):
                 {'enableMode': 1, 'status': 'ok'},
             ],
         },
-    }
+    })
 
     await virtual_client._update_filament_sensor()
 
@@ -954,7 +963,7 @@ async def test_update_skipped_objects_partial_om(virtual_client):
         },
     }
 
-    await virtual_client._update_skipped_objects(job_status)
+    await virtual_client._update_skipped_objects(_job(job_status))
 
     assert virtual_client.printer.job_info.skipped_objects == [0]
 
@@ -964,7 +973,7 @@ async def test_send_build_objects_without_known_bounds(virtual_client):
     """RRF reports [null, null] bounds at print start; send the object without a bbox."""
     virtual_client.send = AsyncMock()
 
-    await virtual_client._send_build_objects([{'name': 'object_0', 'x': [None, None], 'y': [None, None]}])
+    await virtual_client._send_build_objects(_objects([{'name': 'object_0', 'x': [None, None], 'y': [None, None]}]))
 
     entries = virtual_client.send.call_args.args[0].data['objects']
     assert len(entries) == 1
@@ -981,7 +990,7 @@ async def test_send_build_objects_partial_om(virtual_client):
         {'name': 'object_2'},
     ]
 
-    await virtual_client._send_build_objects(build_objects)
+    await virtual_client._send_build_objects(_objects(build_objects))
 
     assert virtual_client.send.call_count == 1
 
@@ -1134,7 +1143,7 @@ async def test_objectmodel_event_resets_printer_timeout(virtual_client):
     virtual_client.printer = Mock()
     virtual_client.printer.status = PrinterStatus.OPERATIONAL
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {'state': {'status': 'idle'}, 'job': {'file': {}}}
+    virtual_client.duet.model = ObjectModel({'state': {'status': 'idle'}, 'job': {'file': {}}})
     virtual_client.duet.events = Mock()
 
     with patch.object(virtual_client, '_update_printer_status', new_callable=AsyncMock):
@@ -1154,10 +1163,11 @@ async def test_connect_event_resets_printer_timeout(virtual_client):
     """Test that a successful connect resets the _printer_timeout."""
     virtual_client._printer_timeout = time.time() - 1  # expired
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
-        'boards': [{'uniqueId': 'unique_id', 'firmwareName': 'RRF', 'firmwareVersion': '3.5'}],
+    virtual_client.duet.unique_id = 'unique_id'
+    virtual_client.duet.model = ObjectModel({
+        'boards': [{'firmwareName': 'RRF', 'firmwareVersion': '3.5'}],
         'network': {'name': 'test-printer'},
-    }
+    })
     virtual_client.duet.upload_stream = AsyncMock()
 
     await virtual_client._duet_on_connect()
@@ -1169,10 +1179,11 @@ async def test_connect_event_resets_printer_timeout(virtual_client):
 async def test_connect_cookie_write_failure_still_reports_firmware_info(virtual_client):
     """A failed cookie write must not skip firmware and connector version reporting."""
     virtual_client.duet = Mock()
-    virtual_client.duet.om = {
-        'boards': [{'uniqueId': 'unique_id', 'firmwareName': 'RRF', 'firmwareVersion': '3.6.3'}],
+    virtual_client.duet.unique_id = 'unique_id'
+    virtual_client.duet.model = ObjectModel({
+        'boards': [{'firmwareName': 'RRF', 'firmwareVersion': '3.6.3'}],
         'network': {'name': 'test-printer'},
-    }
+    })
     virtual_client.duet.upload_stream = AsyncMock(side_effect=IOError("Upload failed: [Errno 13] Permission denied"))
 
     with patch.object(virtual_client, '_set_firmware_info') as set_firmware_info:

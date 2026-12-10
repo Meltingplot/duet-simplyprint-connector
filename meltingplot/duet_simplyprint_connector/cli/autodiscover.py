@@ -137,8 +137,9 @@ async def connect_to_duet(address: str, password: str) -> dict:
 
     try:
         await duet.connect()
-        board = await duet.rr_model(key='boards[0]')
-        board = board['result']
+        unique_id = await duet.board_unique_id()
+        if unique_id is None:
+            return None
         duet_name = await duet.rr_model(key='network.name')
         duet_name = duet_name['result']
         try:
@@ -165,7 +166,7 @@ async def connect_to_duet(address: str, password: str) -> dict:
         'duet_name': f"{duet_name}",
         'duet_uri': normalize_url(f'{address}'),
         'duet_password': password,
-        'duet_unique_id': f"{board['uniqueId']}",
+        'duet_unique_id': unique_id,
         'webcam_uri': normalize_url(webcam_uri) if webcam_uri is not None else None,
         'cookie': cookie,
     }
