@@ -166,3 +166,51 @@ async def test_get_webcam_url_without_hostname():
     finally:
         # Restore the original function
         download_dwc_file = original_download_dwc_file
+
+def _mock_duet(unique_id_result):
+    """Return a RepRapFirmware whose HTTP calls are mocked; rr_model answers per key."""
+    duet = RepRapFirmware(address='http://10.42.0.2', password='reprap')
+    duet.connect = AsyncMock(return_value={'err': 0})
+    duet.close = AsyncMock()
+    answers = {
+        'boards[0].uniqueId': unique_id_result,
+        'network.name': 'My Printer',
+    }
+
+    async def rr_model(key=None, **kwargs):
+        return {'key': key, 'result': answers[key]}
+
+    duet.rr_model = AsyncMock(side_effect=rr_model)
+    return duet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'unique_id_result',
+    ['ABC', [{'uniqueId': 'ABC'}]],
+    ids=['rrf', 'dsf-3.7'],
+)
+async def test_connect_to_duet_queries_unique_id_verbose(monkeypatch, unique_id_result):
+    """Since RRF 3.7 boards[].uniqueId is verbose; it is queried on its own with the 'v' flag."""
+    duet = _mock_duet(unique_id_result)
+    autodiscover = meltingplot.duet_simplyprint_connector.cli.autodiscover
+    monkeypatch.setattr(autodiscover, 'RepRapFirmware', lambda **kwargs: duet)
+    monkeypatch.setattr(autodiscover, 'get_webcam_url', AsyncMock(return_value=None))
+    monkeypatch.setattr(autodiscover, 'get_cookie', AsyncMock(return_value=None))
+
+    result = await autodiscover.connect_to_duet('10.42.0.2', 'reprap')
+
+    assert result['duet_unique_id'] == 'ABC'
+    assert result['duet_name'] == 'My Printer'
+    duet.rr_model.assert_any_await(key='boards[0].uniqueId', verbose=True)
+
+
+@pytest.mark.asyncio
+async def test_connect_to_duet_without_unique_id(monkeypatch):
+    """A Duet that does not report its unique ID cannot be identified and is skipped."""
+    duet = _mock_duet(None)
+    autodiscover = meltingplot.duet_simplyprint_connector.cli.autodiscover
+    monkeypatch.setattr(autodiscover, 'RepRapFirmware', lambda **kwargs: duet)
+
+    assert await autodiscover.connect_to_duet('10.42.0.2', 'reprap') is None
+    duet.close.assert_awaited_once()

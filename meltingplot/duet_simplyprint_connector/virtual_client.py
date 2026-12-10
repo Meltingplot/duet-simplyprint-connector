@@ -13,7 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Optional
+from typing import Optional, Sequence
 
 import aiohttp
 import psutil
@@ -46,6 +46,7 @@ from yarl import URL
 from . import __version__
 from .duet.api import RepRapFirmware
 from .duet.model import DuetPrinter, DuetState
+from .duet.object_model import Board, BuildObject, Heater, Job, ObjectModel, PercentRange, TimesLeft
 from .gcode import GCodeBlock
 from .network import get_local_ip_and_mac
 from .state import map_duet_state_to_printer_status
@@ -125,7 +126,7 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
     watchdog: Watchdog
 
     _last_messagebox_seq: int = -1
-    _last_build_objects: list = None
+    _last_build_objects: Optional[tuple] = None
     _duet_task: Optional[asyncio.Task] = None
     _status_task: Optional[asyncio.Task] = None
 
@@ -204,72 +205,70 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         else:
             await self._check_and_set_cookie()
 
-        board = self.duet.om['boards'][0]
-        network = self.duet.om['network']
-
         if self.config.duet_unique_id is None:
-            await self._set_duet_unique_id(board)
+            await self._set_duet_unique_id(self.duet.unique_id)
         else:
-            self._validate_duet_unique_id(board)
+            self._validate_duet_unique_id(self.duet.unique_id)
 
-        self._set_printer_name(network)
-        self._set_firmware_info(board)
+        model = self.duet.model
+        self._set_printer_name(model.network_name)
+        self._set_firmware_info(model.board)
 
     async def _duet_on_state(self, old_state) -> None:
         """Handle State changes."""
         self.logger.debug(f"Duet state changed from {old_state} to {self.duet.state}")
 
-    async def _set_duet_unique_id(self, board: dict) -> None:
+    async def _set_duet_unique_id(self, unique_id: Optional[str]) -> None:
         """Set the unique ID if it is not set and emit an event to notify the client."""
-        self.config.duet_unique_id = board['uniqueId']
+        if unique_id is None:
+            self.logger.warning('The Duet did not report its unique ID')
+            return
+        self.config.duet_unique_id = unique_id
         await self.event_bus.emit(ClientConfigChangedEvent)
 
-    def _validate_duet_unique_id(self, board: dict) -> None:
+    def _validate_duet_unique_id(self, unique_id: Optional[str]) -> None:
         """Validate the unique ID."""
-        if self.config.duet_unique_id != board['uniqueId']:
+        if self.config.duet_unique_id != unique_id:
             self.logger.error(
-                'Unique ID mismatch: {0} != {1}'.format(self.config.duet_unique_id, board['uniqueId']),
+                'Unique ID mismatch: {0} != {1}'.format(self.config.duet_unique_id, unique_id),
             )
             self.printer.status = PrinterStatus.OFFLINE
             raise ValueError('Unique ID mismatch')
 
-    def _set_printer_name(self, network: dict) -> None:
+    def _set_printer_name(self, network_name: Optional[str]) -> None:
         """Set the printer name."""
+        if network_name is None:
+            return
         name_search = re.search(
             r'(meltingplot)([-\. ])(MBL[ -]?[0-9]{3})([ -]{0,3})(\w{6})?[ ]?(\w+)?',
-            network['name'],
+            network_name,
             re.I,
         )
         try:
             printer_name = name_search.group(3).replace('-', ' ').strip()
             self.printer.firmware.machine_name = f"Meltingplot {printer_name}"
         except (AttributeError, IndexError):
-            self.printer.firmware.machine_name = network['name']
+            self.printer.firmware.machine_name = network_name
 
-    def _set_firmware_info(self, board: dict) -> None:
+    def _set_firmware_info(self, board: Board) -> None:
         """Set the firmware information."""
-        self.printer.firmware.name = board['firmwareName']
-        self.printer.firmware.version = board['firmwareVersion']
+        self.printer.firmware.name = board.firmware_name
+        self.printer.firmware.version = board.firmware_version
         self.printer.set_api_info("Duet", __version__)
         self.printer.set_ui_info("Duet", __version__)
 
-    async def _duet_on_objectmodel(self, old_om) -> None:
+    async def _duet_on_objectmodel(self, old_om: Optional[dict]) -> None:
         """Handle Objectmodel changes."""
         self._reset_printer_timeout()
         await self._update_printer_status()
         await self._update_filament_sensor()
-        await self._mesh_compensation_status(old_om=old_om)
-
-        try:
-            await self._update_temperatures()
-        except KeyError:
-            self.printer.bed.temperature.actual = 0.0
-            self.printer.tools[0].temperature.actual = 0.0
+        await self._mesh_compensation_status(old_model=ObjectModel(old_om))
+        await self._update_temperatures()
 
         if await self._is_printing():
             await self._update_job_info()
 
-        await self._handle_heater_faults(old_om=old_om)
+        await self._handle_heater_faults()
         await self._handle_messagebox()
 
     def _reset_printer_timeout(self):
@@ -640,23 +639,16 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         for obj_id in data.objects:
             await self.duet.gcode(f"M486 P{obj_id}")
 
-    async def _update_skipped_objects(self, job_status: dict) -> None:
+    async def _update_skipped_objects(self, job: Job) -> None:
         """Report build object state back to SimplyPrint."""
-        build = job_status.get('build', {})
-        build_objects = build.get('objects', [])
+        if job.current_object is not None:
+            self.printer.job_info.object = job.current_object
 
-        current_object = build.get('currentObject', None)
-        if current_object is not None and current_object >= 0:
-            self.printer.job_info.object = current_object
+        self.printer.job_info.skipped_objects = job.skipped_objects
 
-        skipped = [
-            idx for idx, obj in enumerate(build_objects) if isinstance(obj, dict) and obj.get('cancelled', False)
-        ]
-        self.printer.job_info.skipped_objects = skipped
+        await self._send_build_objects(job.objects)
 
-        await self._send_build_objects(build_objects)
-
-    async def _send_build_objects(self, build_objects: list) -> None:
+    async def _send_build_objects(self, build_objects: Sequence[Optional[BuildObject]]) -> None:
         """Send build object definitions to SimplyPrint via ObjectsMsg.
 
         Only sends when the object list has changed since the last call.
@@ -664,41 +656,33 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         if not build_objects:
             return
 
+        build_objects = tuple(build_objects)
         if build_objects == self._last_build_objects:
             return
 
-        self._last_build_objects = [dict(obj) for obj in build_objects if obj]
+        self._last_build_objects = build_objects
 
         entries = []
         for idx, obj in enumerate(build_objects):
-            if not obj:
+            if obj is None:
                 continue
-            entry = JobObjectEntry(id=idx, name=obj.get('name'))
+            entry = JobObjectEntry(id=idx, name=obj.name)
 
-            x_bounds = obj.get('x')
-            y_bounds = obj.get('y')
-            # RRF reports [null, null] until the object's bounds are known.
-            if x_bounds and y_bounds and None not in x_bounds and None not in y_bounds:
-                entry.bbox = [x_bounds[0], y_bounds[0], x_bounds[1], y_bounds[1]]
-                entry.center = [
-                    (x_bounds[0] + x_bounds[1]) / 2.0,
-                    (y_bounds[0] + y_bounds[1]) / 2.0,
-                ]
+            if obj.bounds is not None:
+                x_min, y_min, x_max, y_max = obj.bounds
+                entry.bbox = [x_min, y_min, x_max, y_max]
+                entry.center = [(x_min + x_max) / 2.0, (y_min + y_max) / 2.0]
 
             entries.append(entry)
 
         await self.send(ObjectsMsg(data={"objects": entries}))
 
-    async def _handle_heater_faults(self, old_om) -> None:
+    async def _handle_heater_faults(self) -> None:
         """Handle heater faults and send notifications to SimplyPrint."""
-        heaters = self.duet.om.get('heat', {}).get('heaters', [])
         retained_events = []
 
-        for heater_idx, heater in enumerate(heaters):
-            try:
-                if heater['state'] != 'fault':
-                    continue
-            except (KeyError, TypeError):
+        for heater_idx, heater in enumerate(self.duet.model.heaters):
+            if heater is None or not heater.is_fault:
                 continue
 
             self.logger.error(f"Heater {heater_idx} is in fault state")
@@ -738,16 +722,16 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         S6: Blocking, float input (M292 P0 R{value} S{seq})
         S7: Blocking, string input (M292 P0 R"{value}" S{seq})
         """
-        messagebox = self.duet.om.get('state', {}).get('messageBox', None)
+        messagebox = self.duet.model.message_box
         retained_events = []
 
-        if messagebox is not None and isinstance(messagebox, dict):
-            raw_seq = messagebox.get('seq', None)
-            mode = messagebox.get('mode', 0)
-            title = messagebox.get('title', '') or 'Printer Message'
-            message = messagebox.get('message', '')
-            choices = messagebox.get('choices', None)
-            default = messagebox.get('default', None)
+        if messagebox is not None:
+            raw_seq = messagebox.seq
+            mode = messagebox.mode
+            title = messagebox.title or 'Printer Message'
+            message = messagebox.message
+            choices = messagebox.choices
+            default = messagebox.default
 
             # RRF < 3.5 does not provide seq; use content hash for deduplication.
             dedup_key = raw_seq if raw_seq is not None else hash((mode, title, message))
@@ -868,20 +852,23 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
 
     async def _update_temperatures(self) -> None:
         """Update the printer temperatures."""
-        heaters = self.duet.om['heat']['heaters']
-        bed_heater_index = self.duet.om['heat']['bedHeaters'][0]
-
-        self.printer.bed.temperature.actual = heaters[bed_heater_index]['current']
-        self.printer.bed.temperature.target = (
-            heaters[bed_heater_index]['active'] if heaters[bed_heater_index]['state'] != 'off' else 0.0
-        )
+        model = self.duet.model
+        self._set_temperature(self.printer.bed.temperature, model.bed_heater)
 
         for tool_idx, tool in enumerate(self.printer.tools):
-            heater_idx = self.duet.om['tools'][tool_idx]['heaters'][0]
-            tool.temperature.actual = heaters[heater_idx]['current']
-            tool.temperature.target = (heaters[heater_idx]['active'] if heaters[heater_idx]['state'] != 'off' else 0.0)
+            self._set_temperature(tool.temperature, model.tool_heater(tool_idx))
 
         self.printer.ambient_temperature.ambient = self.DEFAULT_AMBIENT_TEMPERATURE
+
+    @staticmethod
+    def _set_temperature(temperature, heater: Optional[Heater]) -> None:
+        """Report a heater's temperatures, 0 if the heater is missing."""
+        if heater is None or heater.current is None:
+            temperature.actual = 0.0
+            temperature.target = 0.0
+            return
+        temperature.actual = heater.current
+        temperature.target = heater.target
 
     async def _check_and_set_cookie(self) -> None:
         """Write the connector cookie to the printer."""
@@ -903,12 +890,11 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
             self.logger.warning(f"Failed to write connector cookie: {e}")
 
     @async_task
-    async def _mesh_compensation_status(self, old_om) -> None:
+    async def _mesh_compensation_status(self, old_model: ObjectModel) -> None:
         """Task to check for mesh compensation changes and send mesh data to SimplyPrint."""
-        old_compensation = old_om.get('move', {}).get('compensation', {}) if old_om else {}
-        compensation = self.duet.om.get('move', {}).get('compensation', {})
+        mesh_file = self.duet.model.mesh_file
 
-        if compensation.get('file') and old_compensation.get('file') != compensation['file']:
+        if mesh_file is not None and old_model.mesh_file != mesh_file:
             try:
                 await self._send_mesh_data()
             except Exception as e:
@@ -949,7 +935,7 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
     async def _update_printer_status(self) -> None:
         old_printer_state = self.printer.status
         is_printing = await self._is_printing()
-        self.printer.status = map_duet_state_to_printer_status(self.duet.om, is_printing)
+        self.printer.status = map_duet_state_to_printer_status(self.duet.model.status, is_printing)
 
         if self.printer.status == PrinterStatus.CANCELLING and old_printer_state == PrinterStatus.PRINTING:
             self.printer.job_info.cancelled = True
@@ -978,31 +964,25 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         self.printer.info.mac = netinfo.mac
 
     async def _update_filament_sensor(self) -> None:
-        filament_monitors = self.duet.om.get('sensors', {}).get('filamentMonitors', [])
-
-        for monitor in filament_monitors:
-            try:
-                enable_mode = monitor['enableMode']
-            except (KeyError, TypeError):
+        for monitor in self.duet.model.filament_monitors:
+            if not monitor.enabled:
                 continue
 
-            if enable_mode > 0:
-                self.printer.settings.has_filament_settings = True
-                if monitor.get('status') == 'ok':
-                    self.printer.filament_sensor.state = FilamentSensorEnum.LOADED
-                else:
+            self.printer.settings.has_filament_settings = True
+            if monitor.is_ok:
+                self.printer.filament_sensor.state = FilamentSensorEnum.LOADED
+            else:
+                self.printer.filament_sensor.state = FilamentSensorEnum.RUNOUT
+                break  # only one sensor is needed
+
+            calibrated = monitor.calibrated
+            configured = monitor.configured or PercentRange()
+            if calibrated and self.printer.status == PrinterStatus.PAUSED:
+                if (
+                    calibrated.percent_min < configured.percent_min or calibrated.percent_max < configured.percent_max
+                ):
                     self.printer.filament_sensor.state = FilamentSensorEnum.RUNOUT
                     break  # only one sensor is needed
-
-                calibrated = monitor.get('calibrated')
-                configured = monitor.get('configured', {})
-                if calibrated and self.printer.status == PrinterStatus.PAUSED:
-                    if calibrated.get('percentMin', 0) < configured.get('percentMin', 0):
-                        self.printer.filament_sensor.state = FilamentSensorEnum.RUNOUT
-                        break  # only one sensor is needed
-                    if calibrated.get('percentMax', 0) < configured.get('percentMax', 0):
-                        self.printer.filament_sensor.state = FilamentSensorEnum.RUNOUT
-                        break  # only one sensor is needed
 
     async def _is_printing(self) -> bool:
         """Check if the printer is currently printing."""
@@ -1014,52 +994,40 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         }:
             return True
 
-        job_status = self.duet.om.get('job', {}).get('file', {})
-        return bool(job_status.get('filename'))
+        return self.duet.model.job.file_name is not None
 
-    async def _update_times_left(self, times_left: dict) -> None:
-        self.printer.job_info.time = times_left.get('filament') or times_left.get(
-            'slicer',
-        ) or times_left.get('file') or 0
+    async def _update_times_left(self, times_left: TimesLeft) -> None:
+        self.printer.job_info.time = times_left.filament or times_left.slicer or times_left.file or 0
 
     async def _update_job_info(self) -> None:
-        job_status = self.duet.om.get('job', {})
+        job = self.duet.model.job
 
-        await self._update_job_progress(job_status)
-        await self._update_job_times_left(job_status)
-        await self._update_job_filename(job_status)
-        await self._update_job_layer(job_status)
-        await self._update_skipped_objects(job_status)
+        await self._update_job_progress(job)
+        await self._update_times_left(job.times_left)
+        await self._update_job_filename(job)
+        await self._update_job_layer(job)
+        await self._update_skipped_objects(job)
 
-    async def _update_job_progress(self, job_status: dict) -> None:
-        try:
-            total_filament_required = sum(job_status['file']['filament'])
-            current_filament = float(job_status['rawExtrusion'])
-            self.printer.job_info.progress = min(
-                current_filament * self.PROGRESS_MAX / total_filament_required,
-                self.PROGRESS_MAX,
-            )
-            self.printer.job_info.filament = round(current_filament, None)
-        except (TypeError, KeyError, ZeroDivisionError):
+    async def _update_job_progress(self, job: Job) -> None:
+        total_filament_required = sum(job.filament_required)
+        if job.raw_extrusion is None or total_filament_required <= 0:
             self.printer.job_info.progress = 0.0
+            return
+        self.printer.job_info.progress = min(
+            job.raw_extrusion * self.PROGRESS_MAX / total_filament_required,
+            self.PROGRESS_MAX,
+        )
+        self.printer.job_info.filament = round(job.raw_extrusion, None)
 
-    async def _update_job_times_left(self, job_status: dict) -> None:
-        try:
-            await self._update_times_left(times_left=job_status['timesLeft'])
-        except (TypeError, KeyError):
-            self.printer.job_info.time = 0
+    async def _update_job_filename(self, job: Job) -> None:
+        if job.file_name is None:
+            return
+        self.printer.job_info.filename = pathlib.PurePath(job.file_name).name
+        if job.duration is not None and job.duration < self.JOB_STARTED_DURATION_THRESHOLD:
+            self.printer.job_info.started = True
 
-    async def _update_job_filename(self, job_status: dict) -> None:
-        try:
-            filepath = job_status['file']['fileName']
-            self.printer.job_info.filename = pathlib.PurePath(filepath).name
-            if job_status.get('duration', 0) < self.JOB_STARTED_DURATION_THRESHOLD:
-                self.printer.job_info.started = True
-        except (TypeError, KeyError):
-            pass
-
-    async def _update_job_layer(self, job_status: dict) -> None:
-        self.printer.job_info.layer = job_status.get('layer', 0)
+    async def _update_job_layer(self, job: Job) -> None:
+        self.printer.job_info.layer = job.layer or 0
 
     async def tick(self, _) -> None:
         """Update the client state."""

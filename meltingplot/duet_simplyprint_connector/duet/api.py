@@ -11,6 +11,7 @@ import aiohttp
 import attr
 
 from .base import DuetAPIBase, reauthenticate
+from .object_model import UNIQUE_ID_KEY, parse_unique_id
 
 
 @attr.s
@@ -235,6 +236,15 @@ class RepRapFirmware(DuetAPIBase):
         async with self._request('get', url, params=params) as r:
             response = await r.json()
         return response
+
+    async def board_unique_id(self) -> Optional[str]:
+        """Get the unique ID of the main board, ``None`` if it is not reported.
+
+        Only this field is queried with the verbose flag, so the rest of the
+        object model does not have to be read verbose for it.
+        """
+        response = await self.rr_model(key=UNIQUE_ID_KEY, verbose=True)
+        return parse_unique_id(response.get('result'))
 
     @reauthenticate()
     async def rr_gcode(self, gcode: str, no_reply: bool = False) -> str:

@@ -12,12 +12,15 @@ from typing import AsyncIterable, BinaryIO, Callable, Optional
 
 from attr import define, field
 from pyee.asyncio import AsyncIOEventEmitter
-from strenum import CamelCaseStrEnum, StrEnum
+from strenum import StrEnum
 
 from .api import RepRapFirmware
 from .base import DuetAPIBase
 from .dsf import DuetSoftwareFramework
 from .dsf_socket import DEFAULT_SOCKET_PATH, DuetControlSocket
+from .object_model import DuetState, ObjectModel
+
+__all__ = ['DuetModelEvents', 'DuetPrinter', 'DuetState', 'merge_dictionary']
 
 
 def merge_dictionary(source, destination):
@@ -88,25 +91,6 @@ class DuetModelEvents(StrEnum):
     close = auto()
 
 
-class DuetState(CamelCaseStrEnum):
-    """Duet State enum."""
-
-    disconnected = auto()
-    starting = auto()
-    updating = auto()
-    off = auto()
-    halted = auto()
-    pausing = auto()
-    paused = auto()
-    resuming = auto()
-    cancelling = auto()
-    processing = auto()
-    simulating = auto()
-    busy = auto()
-    changing_tool = auto()
-    idle = auto()
-
-
 @define
 class DuetPrinter():
     """Duet Printer model class."""
@@ -119,7 +103,6 @@ class DuetPrinter():
 
     # Heightmap parsing
     HEIGHTMAP_CSV_HEADER_LINES = 3
-    RECTANGULAR_GRID_RADIUS = -1  # Sentinel value indicating rectangular grid
 
     # Object model fetch depths
     OM_DEPTH_SHALLOW = 1
@@ -134,6 +117,7 @@ class DuetPrinter():
 
     api: DuetAPIBase = field(factory=RepRapFirmware)
     om = field(type=dict, default=None)
+    unique_id: Optional[str] = field(default=None)
     seqs = field(type=dict, factory=dict)
     logger = field(type=logging.Logger, factory=logging.getLogger)
     events = field(type=AsyncIOEventEmitter, factory=AsyncIOEventEmitter)
@@ -153,20 +137,23 @@ class DuetPrinter():
         self.events.on(DuetModelEvents.objectmodel, self._track_state)
 
     @property
+    def model(self) -> ObjectModel:
+        """Get the current object model.
+
+        Read the printer through this view instead of ``om``: it hides the
+        differences between the supported firmware versions.
+        """
+        return ObjectModel(self.om)
+
+    @property
     def state(self) -> DuetState:
         """Get the state of the printer."""
-        try:
-            return DuetState(self.om['state']['status'])
-        except (KeyError, TypeError):
-            return DuetState.disconnected
+        return self.model.status or DuetState.disconnected
 
     async def _track_state(self, old_om: dict):
         """Track the state of the printer."""
-        if old_om is None:
-            return
-        try:
-            old_state = DuetState(old_om['state']['status'])
-        except (KeyError, TypeError, ValueError):
+        old_state = ObjectModel(old_om).status
+        if old_state is None:
             return
         if self.state != old_state:
             self.logger.debug(f"State change: {old_state} -> {self.state}")
@@ -198,7 +185,19 @@ class DuetPrinter():
                 await self.api.connect()
         result = await self._fetch_full_status()
         self.om = result['result'] if 'result' in result else result
+        self.unique_id = await self._fetch_unique_id()
         self.events.emit(DuetModelEvents.connect)
+
+    async def _fetch_unique_id(self) -> Optional[str]:
+        """Get the unique ID of the main board.
+
+        It is a verbose field since RRF 3.7.0. DSF's /machine/model and the DCS
+        socket report the complete model, verbose fields included; RRF reports
+        the field only when asked for it explicitly.
+        """
+        if self.sbc:
+            return self.model.board.unique_id
+        return await self.api.board_unique_id()
 
     async def _try_socket_connection(self) -> bool:
         """Attempt to connect via the DCS Unix socket.
@@ -255,11 +254,18 @@ class DuetPrinter():
         return await self.reply()
 
     async def heightmap(self) -> dict:
-        """Get the heightmap from the printer."""
-        compensation = self.om['move']['compensation']
+        """Get the heightmap from the printer.
+
+        :raises ValueError: If no height map is loaded
+        """
+        model = self.model
+        mesh_file, grid = model.mesh_file, model.mesh_grid
+        if mesh_file is None or grid is None:
+            raise ValueError('No height map loaded')
+
         heightmap = io.BytesIO()
 
-        async for chunk in self.api.download(filepath=compensation['file']):
+        async for chunk in self.api.download(filepath=mesh_file):
             heightmap.write(chunk)
 
         heightmap.seek(0)
@@ -279,12 +285,11 @@ class DuetPrinter():
             mesh_data.append(x_line)
 
         return {
-            'type':
-            'rectangular' if compensation['liveGrid']['radius'] == self.RECTANGULAR_GRID_RADIUS else 'circular',
-            'x_min': compensation['liveGrid']['mins'][0],
-            'x_max': compensation['liveGrid']['maxs'][0],
-            'y_min': compensation['liveGrid']['mins'][1],
-            'y_max': compensation['liveGrid']['maxs'][1],
+            'type': 'circular' if grid.is_circular else 'rectangular',
+            'x_min': grid.x_min,
+            'x_max': grid.x_max,
+            'y_min': grid.y_min,
+            'y_max': grid.y_max,
             'z_min': z_min,
             'z_max': z_max,
             'mesh_data': mesh_data,
@@ -406,7 +411,7 @@ class DuetPrinter():
                 depth=self.OM_DEPTH_SHALLOW,
                 frequently=False,
                 include_null=True,
-                verbose=True,
+                verbose=False,
             )
         except KeyError:
             response = {}
