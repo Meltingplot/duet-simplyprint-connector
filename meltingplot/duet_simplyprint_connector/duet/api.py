@@ -10,7 +10,7 @@ from zlib import crc32
 import aiohttp
 import attr
 
-from .base import DuetAPIBase, reauthenticate
+from .base import DuetAPIBase, password_redacted, reauthenticate
 from .object_model import UNIQUE_ID_KEY, parse_unique_id
 
 
@@ -41,7 +41,7 @@ class RepRapFirmware(DuetAPIBase):
     # Progress percentage upper bound
     PROGRESS_MAX = 100.0
 
-    password = attr.ib(type=str, default="meltingplot")
+    password = attr.ib(type=str, default="meltingplot", repr=False)
     _last_reply = attr.ib(type=str, default='')
     _last_reply_timeout = attr.ib(type=datetime.datetime, factory=datetime.datetime.now)
 
@@ -123,8 +123,9 @@ class RepRapFirmware(DuetAPIBase):
                 self.session.headers.clear()
 
             json_response = {}
-            async with self._request('get', url, params=params) as r:
-                json_response = await r.json()
+            with password_redacted():
+                async with self._request('get', url, params=params) as r:
+                    json_response = await r.json()
 
             if json_response.get('err', 0) != 0:
                 raise aiohttp.ClientResponseError(

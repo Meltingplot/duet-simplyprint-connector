@@ -23,6 +23,46 @@ _TRANSIENT_ERRORS = (
     aiohttp.ClientConnectionError,
 )
 
+PASSWORD_PARAM = 'password'
+REDACTED = 'redacted'
+
+
+@contextlib.contextmanager
+def password_redacted():
+    """Strip the password from the URL of a response error raised inside.
+
+    rr_connect and DSF's /machine/connect take the password as a query
+    parameter, and the text of a ClientResponseError includes the request
+    URL. Without this, every log line or traceback of a failed connect would
+    show the password. The error is re-raised without its context, so the
+    traceback does not show the original either.
+    """
+    try:
+        yield
+    except aiohttp.ClientResponseError as e:
+        if e.request_info is None:
+            raise
+        request_info = aiohttp.RequestInfo(
+            url=_redact_url(e.request_info.url),
+            method=e.request_info.method,
+            headers=e.request_info.headers,
+            real_url=_redact_url(e.request_info.real_url),
+        )
+        raise type(e)(
+            request_info,
+            e.history,
+            status=e.status,
+            message=e.message,
+            headers=e.headers,
+        ) from None
+
+
+def _redact_url(url):
+    """Return the URL with the value of its password parameter replaced."""
+    if PASSWORD_PARAM not in url.query:
+        return url
+    return url.update_query({PASSWORD_PARAM: REDACTED})
+
 
 def reauthenticate(retries: int = 3, auth_error_status: list[int] = None):
     """Reauthenticate API requests.
@@ -95,7 +135,7 @@ class DuetAPIBase(abc.ABC):
     MAX_REAUTH_ATTEMPTS = 3
 
     address = attr.ib(type=str, default="http://10.42.0.2")
-    password = attr.ib(type=str, default="reprap")
+    password = attr.ib(type=str, default="reprap", repr=False)
     session_timeout = attr.ib(type=int, default=DEFAULT_SESSION_TIMEOUT)
     http_timeout = attr.ib(type=int, default=DEFAULT_HTTP_TIMEOUT)
     http_retries = attr.ib(type=int, default=DEFAULT_HTTP_RETRIES)

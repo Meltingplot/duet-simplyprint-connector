@@ -241,10 +241,8 @@ class AutoDiscover():
         ipv4_addresses = convert_cidr_to_list(ipv4_range)
         ipv6_addresses = convert_cidr_to_list(ipv6_range)
 
-        click.echo(
-            f'Starting autodiscovery with password: {password}, '
-            f'IPv4 range: {ipv4_range}, and IPv6 range: {ipv6_range}',
-        )
+        # Never echo the password: under systemd stdout ends up in the journal.
+        click.echo(f'Starting autodiscovery with IPv4 range: {ipv4_range} and IPv6 range: {ipv6_range}')
 
         responses = asyncio.run(connect_to_range(password, ipv4_addresses, ipv6_addresses))
 

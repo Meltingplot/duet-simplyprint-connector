@@ -32,9 +32,6 @@ WATCHDOG_STARTUP_OFFSET = 600  # 10 minutes initial grace period
 # Camera worker pool sizing
 CAMERA_WORKERS_DIVISOR = 10  # 1 worker per N configs
 
-# Password display masking
-PASSWORD_VISIBLE_CHARS = 2
-
 
 def rescan_existing_networks(app):
     """
@@ -84,10 +81,7 @@ def run_app(autodiscover, app, profile, watchdog: Watchdog):
 
     try:
         for network, pwd in networks.items():
-            click.echo(
-                f"Scanning existing network: {network}"
-                f" with password {pwd[:PASSWORD_VISIBLE_CHARS]}{'*' * (len(pwd) - PASSWORD_VISIBLE_CHARS)}",
-            )
+            click.echo(f"Scanning existing network: {network}")
             if ':' in network:
                 autodiscover._autodiscover(password=pwd, ipv6_range=network, ipv4_range='127.0.0.1/32')
             else:
