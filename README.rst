@@ -38,10 +38,10 @@ Supported features:
 - Leave a cookie on the printer to identify the printer in the future (``0:/sys/simplyprint-connector.json``)
 - Grab the webcam URL from DWC settings file from the printer
 - Webcam URL can be a snapshot endpoint or MJPEG stream
+- PSU control: switch the ATX power supply with M80/M81 and report its state (needs an ATX power port configured with ``M80 C"port"``; switching off is refused during a print)
 
 Missing features:
 
-- PSU Control
 - GCode Macros / Scripts [not yet implemented by SimplyPrint.io for Duet]
 - GCode terminal [not yet implemented by SimplyPrint.io for Duet]
 - Receive messages from Printer in SimplyPrint.io [not yet implemented by SimplyPrint.io for Duet]

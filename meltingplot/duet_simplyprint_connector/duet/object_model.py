@@ -406,6 +406,12 @@ class ObjectModel:
         return _enum(DuetState, _dig(self._raw, 'state', 'status'))
 
     @property
+    def atx_power(self) -> Optional[bool]:
+        """Whether the ATX power supply is on, ``None`` if no ATX power port is configured (M80 C"port")."""
+        value = _dig(self._raw, 'state', 'atxPower')
+        return value if isinstance(value, bool) else None
+
+    @property
     def board(self) -> Board:
         """The main board."""
         return Board.parse(_dig(self._raw, 'boards', 0))

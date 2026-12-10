@@ -34,10 +34,13 @@ from simplyprint_ws_client.core.ws_protocol.messages import (
     GcodeDemandData,
     MeshDataMsg,
     ObjectsMsg,
+    PeripheralActionDemandData,
+    PeripheralDefinitionsMsg,
     PrinterSettingsMsg,
     ResolveNotificationDemandData,
     SkipObjectsDemandData,
 )
+from simplyprint_ws_client.core.ws_protocol.models import PeripheralAction
 from simplyprint_ws_client.shared.camera.mixin import ClientCameraMixin
 from simplyprint_ws_client.shared.files.file_download import FileDownload
 from simplyprint_ws_client.shared.hardware.physical_machine import PhysicalMachine
@@ -122,11 +125,15 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
     # Job info
     JOB_STARTED_DURATION_THRESHOLD = 10  # seconds
 
+    # SimplyPrint peripheral definition of the ATX power supply: read/write, on or off
+    ATX_POWER_DEFINITION = {'f': 'rw', 'n': 'ATX power', 'vt': 'bool'}
+
     duet: DuetPrinter
     watchdog: Watchdog
 
     _last_messagebox_seq: int = -1
     _last_build_objects: Optional[tuple] = None
+    _atx_power_configured: bool = False
     _duet_task: Optional[asyncio.Task] = None
     _status_task: Optional[asyncio.Task] = None
 
@@ -270,6 +277,7 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
 
         await self._handle_heater_faults()
         await self._handle_messagebox()
+        await self._update_atx_power()
 
     def _reset_printer_timeout(self):
         """Reset the printer timeout to 5 minutes from now."""
@@ -638,6 +646,62 @@ class VirtualClient(DefaultClient[VirtualConfig], ClientCameraMixin[VirtualConfi
         self.logger.info(f"Skipping objects: {data.objects}")
         for obj_id in data.objects:
             await self.duet.gcode(f"M486 P{obj_id}")
+
+    # psu_keepalive needs no handler: RRF has no idle timer that would switch the ATX power off.
+
+    async def on_psu_on(self, _) -> None:
+        """Switch the ATX power supply on."""
+        await self._set_atx_power(True)
+
+    async def on_psu_off(self, _) -> None:
+        """Switch the ATX power supply off."""
+        await self._set_atx_power(False)
+
+    async def on_peripheral_action(self, data: PeripheralActionDemandData) -> None:
+        """Switch a peripheral; the ATX power supply is the only one."""
+        if data.id != self.printer.power().peripheral_id:
+            self.logger.warning(f"Unknown peripheral {data.id!r}")
+            return
+        if data.action == PeripheralAction.SET:
+            on = bool(data.value)
+        else:
+            on = data.action == PeripheralAction.ON
+        await self._set_atx_power(on)
+
+    async def _set_atx_power(self, on: bool) -> None:
+        """Switch the ATX power supply with M80 or M81."""
+        if self.duet.model.atx_power is None:
+            self.logger.warning('ATX power switch requested, but the Duet has no ATX power port configured')
+            return
+        if not on and await self._is_printing():
+            self.logger.warning('Refusing to switch the ATX power off during a print')
+            return
+        await self.duet.gcode('M80' if on else 'M81')
+
+    def get_current_peripheral_definitions(self) -> Optional[dict]:
+        """Describe the peripherals SimplyPrint can show and switch."""
+        if not self._atx_power_configured:
+            return None
+        return {self.printer.power().peripheral_id: self.ATX_POWER_DEFINITION}
+
+    async def _update_atx_power(self) -> None:
+        """Report the ATX power supply to SimplyPrint as peripheral."""
+        atx_power = self.duet.model.atx_power
+        configured = atx_power is not None
+
+        if configured != self._atx_power_configured:
+            # SimplyPrint asks for the definitions on connect; tell it when the ATX port is (un)configured later.
+            self._atx_power_configured = configured
+            await self.send(
+                PeripheralDefinitionsMsg(data=self.get_current_peripheral_definitions() or {}),
+                skip_dispatch=True,
+            )
+
+        psu = self.printer.power()
+        if configured:
+            psu.set(atx_power, available=True)
+        elif psu.state is not None:
+            psu.update(available=False)
 
     async def _update_skipped_objects(self, job: Job) -> None:
         """Report build object state back to SimplyPrint."""
