@@ -1,4 +1,4 @@
-simplyprint-ws-client==1.0.1rc44
+simplyprint-ws-client==1.0.1rc49
 aiohttp
 attrs
 requests
