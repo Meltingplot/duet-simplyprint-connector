@@ -22,6 +22,7 @@ import io
 import ipaddress
 import json
 import urllib.parse
+from typing import Optional
 
 import aiohttp
 import click
@@ -61,16 +62,34 @@ def _format_hostname_for_url(hostname: str) -> str:
     return hostname
 
 
-async def get_webcam_url(duet: RepRapFirmware) -> str:
+def _dwc_webcam_url(dwc_settings: dict) -> Optional[str]:
+    """Return the webcam URL configured in DWC, or None if no webcam is enabled.
+
+    DWC up to 3.6 nests its settings under 'main'. DWC 3.7 stores them at
+    the top level, next to 'schemaVersion'.
+    """
+    webcam = dwc_settings.get('webcam')
+    if not isinstance(webcam, dict):
+        webcam = (dwc_settings.get('main') or {}).get('webcam')
+    if not isinstance(webcam, dict):
+        return None
+
+    # Without a URL the result would be the Duet's own address, i.e. the DWC page.
+    webcam_url = webcam.get('url')
+    if not webcam_url or webcam.get('enabled') is False:
+        return None
+    return webcam_url
+
+
+async def get_webcam_url(duet: RepRapFirmware) -> Optional[str]:
     """Sanitize the webcam URL."""
     dwc_settings = await download_dwc_file(duet)
 
     if dwc_settings is None:
         return None
 
-    try:
-        webcam_url = dwc_settings['main']['webcam']['url']
-    except KeyError:
+    webcam_url = _dwc_webcam_url(dwc_settings)
+    if webcam_url is None:
         return None
 
     if "[HOSTNAME]" in webcam_url:
